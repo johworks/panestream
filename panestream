@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import uuid
+
+
+ROLES = {
+    "coordinator": (
+        "Take the operator's goal, assign implementation to the builder, and ask the "
+        "reviewer to check the result. Own the plan and report the outcome to the operator."
+    ),
+    "builder": (
+        "Wait for a task from the coordinator. Implement it in the shared checkout, "
+        "run the relevant checks, and tell the coordinator what changed."
+    ),
+    "reviewer": (
+        "Wait for a review request. Inspect the shared checkout and report findings "
+        "to the coordinator. Leave implementation edits to the builder."
+    ),
+}
+SOCKET = os.environ.get("PANESTREAM_SOCKET", "panestream")
+NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
+MAX_MESSAGE_BYTES = 64 * 1024
+
+
+class PanestreamError(Exception):
+    pass
+
+
+def tmux(*args, data=None, check=True):
+    result = subprocess.run(
+        ["tmux", "-L", SOCKET, *args], input=data, capture_output=True,
+        encoding="utf-8", errors="replace",
+    )
+    if check and result.returncode:
+        raise PanestreamError(result.stderr.strip() or f"tmux {args[0]} failed")
+    return result
+
+
+def output(*args):
+    return tmux(*args).stdout.rstrip("\n")
+
+
+def stream_name(value):
+    if not NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("use 1–48 letters, digits, dashes, or underscores, starting with a letter or digit")
+    return value
+
+
+def streams():
+    result = tmux("list-sessions", "-F", "#{session_id}\t#{session_name}\t#{@panestream}", check=False)
+    if result.returncode and ("no server running" in result.stderr or "No such file or directory" in result.stderr):
+        return {}
+    if result.returncode:
+        raise PanestreamError(result.stderr.strip())
+    sessions = (row.split("\t") for row in result.stdout.splitlines())
+    return {name: session for session, name, managed in sessions if managed == "1"}
+
+
+def caller():
+    pane = os.environ.get("TMUX_PANE", "")
+    socket = os.environ.get("TMUX", "").rsplit(",", 2)[0]
+    if not socket or not re.fullmatch(r"%\d+", pane):
+        return "", ""
+    result = tmux(
+        "display-message", "-p", "-t", pane,
+        "#{socket_path}\t#{session_name}\t#{@panestream}\t#{@panestream_role}",
+        check=False,
+    )
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) == 4 and fields[0] == socket and fields[2] == "1":
+        return fields[1], fields[3]
+    return "", ""
+
+
+def resolve_stream(name):
+    current, role = caller()
+    name = name or current
+    if not name:
+        raise PanestreamError("outside a Panestream pane, pass --stream NAME")
+    session = streams().get(name)
+    if not session:
+        raise PanestreamError(f"no workstream named {name!r}")
+    sender = f"{role}@{current}" if role in ROLES else "operator"
+    return name, session, sender
+
+
+def panes(session):
+    rows = output(
+        "list-panes", "-s", "-t", session,
+        "-F", "#{@panestream_role}\t#{pane_id}\t#{pane_dead}\t#{@panestream_hold}\t#{pane_mode}",
+    )
+    return {role: (pane, dead, hold, mode) for role, pane, dead, hold, mode in
+            (row.split("\t") for row in rows.splitlines()) if role in ROLES}
+
+
+def role_pane(session, role):
+    target = panes(session).get(role)
+    if not target:
+        raise PanestreamError(f"the {role} pane is missing")
+    return target[0]
+
+
+def launch_commands(options, directory):
+    commands = {}
+    cli = shlex.join([str(Path(__file__).resolve()), "send"])
+    for role, instructions in ROLES.items():
+        custom = getattr(options, role)
+        if custom is None:
+            prompt = (
+                f"You are the {role} in the Panestream workstream {options.name!r}. "
+                f"{instructions} When you need to contact another role, run "
+                f"{cli} ROLE 'message' using coordinator, builder, or reviewer as ROLE. "
+                "Messages from peers start with [Panestream from ...]. Report delivery errors."
+            )
+            argv = ["codex", "--no-alt-screen", "-c", "developer_instructions=" + json.dumps(prompt, ensure_ascii=False)]
+        else:
+            argv = shlex.split(custom)
+        program = argv[0] if argv else ""
+        if program and not os.path.isabs(program) and "/" in program:
+            program = directory / program
+        if not program or not shutil.which(program):
+            program = argv[0] if argv else custom
+            raise PanestreamError(f"{role} command is unavailable: {program!r}")
+        commands[role] = "exec " + shlex.join(argv)
+    return commands
+
+
+def start(options):
+    version = output("-V")
+    match = re.match(r"tmux (\d+)\.(\d+)", version)
+    if match and tuple(map(int, match.groups())) < (3, 7):
+        raise PanestreamError(f"tmux 3.7 or newer is required for paste detection (found {version})")
+    cwd = Path(options.cwd).resolve(strict=True)
+    if not cwd.is_dir():
+        raise PanestreamError(f"expected a directory: {cwd}")
+    directory = str(cwd).replace("#", "##")  # tmux expands formats in -c.
+    commands = launch_commands(options, cwd)
+    # Keep pane IDs stable during setup and retain the output of agents that exit.
+    placeholder = "exec sleep infinity"
+    session, coordinator = output(
+        "new-session", "-d", "-P", "-F", "#{session_id}\t#{pane_id}",
+        "-s", options.name, "-n", "team", "-c", directory, "-x", "120", "-y", "36",
+        "-e", f"PANESTREAM_SOCKET={SOCKET}", placeholder,
+    ).split("\t")
+    try:
+        builder = output("split-window", "-d", "-v", "-t", coordinator, "-c", directory, "-P", "-F", "#{pane_id}", placeholder)
+        reviewer = output("split-window", "-d", "-h", "-t", builder, "-c", directory, "-P", "-F", "#{pane_id}", placeholder)
+        tmux(
+            "set-option", "-w", "-t", coordinator, "remain-on-exit", "on", ";",
+            "set-option", "-w", "-t", coordinator, "synchronize-panes", "off", ";",
+            "set-option", "-w", "-t", coordinator, "pane-border-status", "top", ";",
+            "set-option", "-w", "-t", coordinator, "pane-border-format", " #{@panestream_role}#{?@panestream_hold, (held),} ",
+        )
+        for role, pane in zip(ROLES, (coordinator, builder, reviewer)):
+            tmux("set-option", "-p", "-t", pane, "@panestream_role", role)
+            tmux("respawn-pane", "-k", "-t", pane, "-c", directory, commands[role])
+        tmux("set-option", "-t", session, "@panestream", "1")
+    except (Exception, KeyboardInterrupt):
+        tmux("kill-session", "-t", session, check=False)
+        raise
+    print(f"Started {options.name}. Attach with panestream attach {options.name}.")
+
+
+def attach(session):
+    command = ["tmux", "-L", SOCKET]
+    environment = os.environ.copy()
+    socket = output("display-message", "-p", "-t", f"{session}:", "#{socket_path}")
+    if environment.get("TMUX", "").rsplit(",", 2)[0] == socket:
+        command += ["switch-client", "-t", session]
+    else:
+        environment.pop("TMUX", None)
+        environment.pop("TMUX_PANE", None)
+        command += ["attach-session", "-t", session]
+    return subprocess.call(command, env=environment)
+
+
+def read_message(argument):
+    if argument is None or argument == "-":
+        if sys.stdin.isatty():
+            raise PanestreamError("pass a message argument or pipe UTF-8 text into send")
+        data = sys.stdin.buffer.read(MAX_MESSAGE_BYTES + 1)
+        if len(data) > MAX_MESSAGE_BYTES:
+            raise PanestreamError("messages must be at most 64 KiB")
+        message = data.decode("utf-8")
+    else:
+        message = argument
+    message = message.replace("\r\n", "\n").rstrip("\n")
+    if not message.strip():
+        raise PanestreamError("message is empty")
+    if len(message.encode("utf-8")) > MAX_MESSAGE_BYTES:
+        raise PanestreamError("messages must be at most 64 KiB")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", message):
+        raise PanestreamError("messages may contain text, tabs, and newlines only")
+    return message
+
+
+def deliver(session, role, sender, message, draft):
+    pane = role_pane(session, role)
+    buffer = "panestream-" + uuid.uuid4().hex
+    # Keep the eligibility check, copy-mode exit, paste and submit in one tmux queue.
+    # Copy mode has its own screen, so check bracketed paste after leaving it.
+    eligible = (
+        "#{&&:#{||:#{!:#{pane_in_mode}},#{==:#{pane_mode},copy-mode}},"
+        "#{!:#{||:#{pane_dead},#{||:#{pane_input_off},#{||:#{@panestream_hold},#{synchronize-panes}}}}}}"
+    )
+    action = f"paste-buffer -dpr -b {buffer} -t {pane}"
+    if not draft:
+        action += f" ; send-keys -t {pane} Enter"
+    action += " ; display-message -p accepted"
+    guarded_paste = (
+        f"copy-mode -q -t {pane} ; "
+        f"if-shell -F -t {pane} '#{{bracket_paste_flag}}' '{action}'"
+    )
+    try:
+        tmux("load-buffer", "-b", buffer, "-", data=f"[Panestream from {sender}]\n{message}")
+        result = output("if-shell", "-F", "-t", pane, eligible, guarded_paste)
+    finally:
+        tmux("delete-buffer", "-b", buffer, check=False)
+    if result != "accepted":
+        raise PanestreamError(f"{role} did not accept input. Check status, release any hold, and open the agent's prompt before retrying.")
+    print(f"{'Pasted into' if draft else 'Submitted to'} {role}.")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run a coordinator, builder, and reviewer in persistent tmux panes.")
+    commands = parser.add_subparsers(dest="action", required=True)
+    new = commands.add_parser("new", help="start a detached workstream")
+    new.add_argument("name", type=stream_name)
+    new.add_argument("--cwd", default=".", help="shared working directory (default: current directory)")
+    for role in ROLES:
+        new.add_argument(f"--{role}", metavar="COMMAND", help=f"{role} command (default: Codex)")
+    for action, help_text in (
+        ("attach", "attach to a workstream"), ("status", "show its role panes"), ("stop", "end its tmux session"),
+    ):
+        command = commands.add_parser(action, help=help_text)
+        command.add_argument("name", nargs="?", type=stream_name)
+    commands.add_parser("ls", help="list live workstreams")
+    send = commands.add_parser("send", help="paste and submit a message to a role")
+    send.add_argument("--stream", type=stream_name)
+    send.add_argument("--draft", action="store_true", help="paste without pressing Enter")
+    send.add_argument("role", choices=ROLES)
+    send.add_argument("message", nargs="?", help="text, or omit to read from stdin")
+    for action, help_text in (("hold", "block incoming messages"), ("release", "allow incoming messages")):
+        command = commands.add_parser(action, help=help_text)
+        command.add_argument("--stream", type=stream_name)
+        command.add_argument("role", choices=ROLES)
+    return parser.parse_args()
+
+
+def main():
+    options = parse_args()
+    if not NAME.fullmatch(SOCKET):
+        raise PanestreamError("PANESTREAM_SOCKET must be a valid workstream name")
+    if options.action == "new":
+        start(options)
+        return 0
+    if options.action == "ls":
+        for name in sorted(streams()):
+            print(name)
+        return 0
+    name, session, sender = resolve_stream(getattr(options, "name", None) or getattr(options, "stream", None))
+    if options.action == "attach":
+        return attach(session)
+    if options.action == "stop":
+        tmux("kill-session", "-t", session)
+        print(f"Stopped {name}.")
+    elif options.action == "status":
+        current_panes = panes(session)
+        for role in ROLES:
+            pane, dead, hold, mode = current_panes.get(role, ("missing", "0", "0", ""))
+            state = "exited" if dead == "1" else "held" if hold == "1" else mode
+            print(f"{role:<12} {pane}" + (f" ({state})" if state else ""))
+    elif options.action in ("hold", "release"):
+        pane = role_pane(session, options.role)
+        if options.action == "hold":
+            tmux("set-option", "-p", "-t", pane, "@panestream_hold", "1")
+        else:
+            tmux("set-option", "-pu", "-t", pane, "@panestream_hold")
+    elif options.action == "send":
+        deliver(session, options.role, sender, read_message(options.message), options.draft)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (PanestreamError, OSError, ValueError) as error:
+        print(f"panestream: {error}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

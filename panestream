@@ -67,14 +67,12 @@ def streams():
 def caller():
     pane = os.environ.get("TMUX_PANE", "")
     socket = os.environ.get("TMUX", "").rsplit(",", 2)[0]
-    if not socket or not re.fullmatch(r"%\d+", pane):
+    if Path(socket).name != SOCKET or not re.fullmatch(r"%\d+", pane):
         return "", ""
-    result = tmux(
+    fields = output(
         "display-message", "-p", "-t", pane,
         "#{socket_path}\t#{session_name}\t#{@panestream}\t#{@panestream_role}",
-        check=False,
-    )
-    fields = result.stdout.rstrip("\n").split("\t")
+    ).split("\t")
     if len(fields) == 4 and fields[0] == socket and fields[2] == "1":
         return fields[1], fields[3]
     return "", ""
@@ -118,7 +116,8 @@ def launch_commands(options, directory):
                 f"You are the {role} in the Panestream workstream {options.name!r}. "
                 f"{instructions} When you need to contact another role, run "
                 f"{cli} ROLE 'message' using coordinator, builder, or reviewer as ROLE. "
-                "Messages from peers start with [Panestream from ...]. Report delivery errors."
+                "Messages from peers start with [Panestream from ...]. If access to the tmux socket "
+                "requires permission, use the normal approval flow. Report delivery errors."
             )
             argv = ["codex", "--no-alt-screen", "-c", "developer_instructions=" + json.dumps(prompt, ensure_ascii=False)]
         else:

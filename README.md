@@ -15,7 +15,20 @@ cd panestream
 
 Give the task to the coordinator in the top pane. The builder and reviewer run below it. The three roles share the checkout. The coordinator assigns work, the builder edits and tests, and the reviewer reports findings to the coordinator. The Codex launch preset sets `developer_instructions` for each pane and uses inline mode to preserve scrollback.
 
-Detach with the tmux prefix followed by `d` (`Ctrl-b d` by default). Use `./panestream ls` to find active streams, `./panestream attach feature` to rejoin, and `./panestream stop feature` to end the session. The server uses a separate tmux socket named `panestream` and loads your usual tmux configuration.
+## Navigate the panes
+
+The coordinator is cyan, the builder is green, and the reviewer is amber. The focused pane has a filled title. Panestream uses a separate tmux socket named `panestream` and loads your usual tmux configuration. Press your tmux prefix (`Ctrl-b` by default), release it, then press the next key.
+
+| Key after the prefix | Action |
+| --- | --- |
+| Arrow keys | Focus a neighboring pane |
+| `o` | Cycle through panes |
+| `z` | Zoom the focused pane or restore the layout |
+| `[` | Open copy mode to scroll and select text |
+| `?` | Show tmux keybindings |
+| `d` | Detach and leave the agents running |
+
+With tmux mouse mode enabled, click a pane to focus it. Use `./panestream ls` to find active streams, `./panestream attach feature` to rejoin, and `./panestream stop feature` to end the session.
 
 ## Send a message
 

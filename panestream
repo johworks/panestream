@@ -25,6 +25,11 @@ ROLES = {
         "to the coordinator. Leave implementation edits to the builder."
     ),
 }
+ROLE_COLORS = {
+    "coordinator": "colour81",
+    "builder": "colour114",
+    "reviewer": "colour221",
+}
 SOCKET = os.environ.get("PANESTREAM_SOCKET", "panestream")
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}")
 MAX_MESSAGE_BYTES = 64 * 1024
@@ -132,6 +137,19 @@ def launch_commands(options, directory):
     return commands
 
 
+def style_pane(pane, role):
+    color = ROLE_COLORS[role]
+    label = (
+        f"#[fg=#{{?pane_active,colour16,{color}}},bg=#{{?pane_active,{color},default}},bold]"
+        " #{@panestream_role}#{?@panestream_hold, (held),} #[default]"
+    )
+    tmux(
+        "set-option", "-p", "-t", pane, "pane-border-format", label, ";",
+        "set-option", "-p", "-t", pane, "pane-border-style", f"fg={color}", ";",
+        "set-option", "-p", "-t", pane, "pane-active-border-style", f"fg={color}",
+    )
+
+
 def start(options):
     version = output("-V")
     match = re.match(r"tmux (\d+)\.(\d+)", version)
@@ -150,16 +168,21 @@ def start(options):
         "-e", f"PANESTREAM_SOCKET={SOCKET}", placeholder,
     ).split("\t")
     try:
+        # A reused tmux server may have been started with a different color preference.
+        if "NO_COLOR" in os.environ:
+            tmux("set-environment", "-t", session, "NO_COLOR", os.environ["NO_COLOR"])
+        else:
+            tmux("set-environment", "-r", "-t", session, "NO_COLOR")
         builder = output("split-window", "-d", "-v", "-t", coordinator, "-c", directory, "-P", "-F", "#{pane_id}", placeholder)
         reviewer = output("split-window", "-d", "-h", "-t", builder, "-c", directory, "-P", "-F", "#{pane_id}", placeholder)
         tmux(
             "set-option", "-w", "-t", coordinator, "remain-on-exit", "on", ";",
             "set-option", "-w", "-t", coordinator, "synchronize-panes", "off", ";",
-            "set-option", "-w", "-t", coordinator, "pane-border-status", "top", ";",
-            "set-option", "-w", "-t", coordinator, "pane-border-format", " #{@panestream_role}#{?@panestream_hold, (held),} ",
+            "set-option", "-w", "-t", coordinator, "pane-border-status", "top",
         )
         for role, pane in zip(ROLES, (coordinator, builder, reviewer)):
             tmux("set-option", "-p", "-t", pane, "@panestream_role", role)
+            style_pane(pane, role)
             tmux("respawn-pane", "-k", "-t", pane, "-c", directory, commands[role])
         tmux("set-option", "-t", session, "@panestream", "1")
     except (Exception, KeyboardInterrupt):

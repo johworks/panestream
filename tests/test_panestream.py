@@ -92,8 +92,15 @@ class PanestreamTest(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_workstream_pane_delivery(self):
+        self.env["NO_COLOR"] = "1"
         team = self.start("example")
+        self.env.pop("NO_COLOR")
         second = self.start("example-two")
+        self.assertEqual(self.tmux("show-environment", "-t", "example", "NO_COLOR").stdout, "NO_COLOR=1\n")
+        self.assertEqual(self.tmux("show-environment", "-t", "example-two", "NO_COLOR").stdout, "-NO_COLOR\n")
+        for role, color in (("coordinator", "colour81"), ("builder", "colour114"), ("reviewer", "colour221")):
+            style = self.tmux("show-options", "-pv", "-t", team[role], "pane-border-style").stdout.strip()
+            self.assertEqual(style, f"fg={color}")
         self.assertEqual(self.cli("ls").stdout.splitlines(), ["example", "example-two"])
         target = team["coordinator"]
         cwd = self.tmux("display-message", "-p", "-t", target, "#{pane_current_path}").stdout.strip()

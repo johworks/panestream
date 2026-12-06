@@ -110,7 +110,7 @@ def role_pane(session, role):
 
 def launch_commands(options, directory):
     commands = {}
-    cli = shlex.join([str(Path(__file__).resolve()), "send"])
+    cli = shlex.join([str(Path(__file__).resolve()), "send", "--stream", options.name])
     for role, instructions in ROLES.items():
         custom = getattr(options, role)
         if custom is None:

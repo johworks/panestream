@@ -15,6 +15,8 @@ cd panestream
 
 Give the task to the coordinator in the top pane. The builder and reviewer run below it. The three roles share the checkout. The coordinator assigns work, the builder edits and tests, and the reviewer reports findings to the coordinator. The Codex launch preset sets `developer_instructions` for each pane and uses inline mode to preserve scrollback.
 
+The default coordinator posts short updates when work changes hands, a review comes back, or progress is blocked. Each update gives enough context to rejoin the workstream after switching away. It states the goal, what's done, who has the work now, and what happens next. Status recaps and final reports also say what was verified and what still needs attention.
+
 ## Navigate the panes
 
 The coordinator is cyan, the builder is green, and the reviewer is amber. The focused pane has a filled title. Panestream uses a separate tmux socket named `panestream` and loads your usual tmux configuration. Press your tmux prefix (`Ctrl-b` by default), release it, then press the next key.
